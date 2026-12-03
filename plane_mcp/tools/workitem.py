@@ -38,6 +38,7 @@ from plane_mcp.toolkit import (
     coerce_list,
     envelope,
     ids_of,
+    itqan_ext,
     missing,
     one_of,
     opt,
@@ -138,6 +139,13 @@ ACTIONS = (
         "count",
         optional=("project_id", "pql", "group_by", "sub_group_by"),
         note="counts the whole workspace unless project_id narrows it",
+        read=True,
+    ),
+    Action(
+        "tree",
+        ("workitem_identifier",),
+        ("depth",),
+        note="subtree of PROJ-N: state totals, not-done ids, blocked_by",
         read=True,
     ),
     Action("create", ("project_id", "name"), WRITE_FIELDS[1:]),
@@ -490,6 +498,7 @@ def register(mcp: FastMCP) -> None:
             "triage",
             "search",
             "count",
+            "tree",
             "create",
             "update",
             "delete",
@@ -538,6 +547,7 @@ def register(mcp: FastMCP) -> None:
         # Tri-state: False publishes a draft, unset leaves the flag alone.
         is_draft: bool | None = None,
         archive: bool | None = None,
+        depth: int = 0,
     ) -> WorkItem | WorkItemDetail | WorkItemSearch | dict[str, Any] | list[Any] | str | None:
         client, workspace_slug = get_plane_client_context()
 
@@ -614,6 +624,25 @@ def register(mcp: FastMCP) -> None:
                     external_id,
                     opt(fields),
                 )
+            # Our Plane filters in SQL (server_ext). Use it when the whole pql translates exactly.
+            if action == "list" and project_id and pql and itqan_ext.available(client):
+                local = client_pql(pql)
+                if isinstance(local, dict):
+                    return local
+                ext_params = itqan_ext.pql_params(local)
+                if ext_params is not None:
+                    page = itqan_ext.server_list(
+                        client,
+                        workspace_slug,
+                        project_id,
+                        ext_params,
+                        per_page=per_page,
+                        cursor=cursor,
+                        order_by=order_by,
+                        fields=opt(fields),
+                    )
+                    if page is not None:
+                        return page
             # The pql check below reads the clause columns off every row, so ask the server for
             # them too, then hand back only the columns the caller asked for.
             asked = fields
@@ -691,6 +720,15 @@ def register(mcp: FastMCP) -> None:
             return page
 
         if action == "count":
+            if project_id and not sub_group_by and itqan_ext.available(client):
+                local = client_pql(pql) if pql else ""
+                if isinstance(local, dict):
+                    return local
+                ext_params = itqan_ext.pql_params(local)
+                if ext_params is not None:
+                    counted = itqan_ext.server_count(client, workspace_slug, project_id, ext_params, group_by)
+                    if counted is not None:
+                        return counted
             scoped = _scoped_pql(pql, project_id)
             try:
                 response = client.work_items.count_workspace(
@@ -722,6 +760,41 @@ def register(mcp: FastMCP) -> None:
                     return failure
                 raise
             return response.model_dump()
+
+        if action == "tree":
+            if not workitem_identifier:
+                return missing(action, "workitem_identifier")
+            if depth < 0:
+                return "Error: depth must be 1 or more (0 means every level)."
+            found = resolve_workitem(client, workspace_slug, workitem_identifier)
+            if isinstance(found, str):
+                return found
+            tree_project, tree_root = found
+            if itqan_ext.available(client):
+                return itqan_ext.server_tree(
+                    client, workspace_slug, tree_project, workitem_identifier.strip().upper(), depth
+                )
+            # A stock Plane: one full board download, tree built here.
+            board = filter_board(
+                lambda page_cursor: client.work_items.list(
+                    workspace_slug=workspace_slug,
+                    project_id=tree_project,
+                    params=WorkItemQueryParams(per_page=100, cursor=page_cursor),
+                ),
+                lambda: [],
+                "",
+                "id,sequence_id,name,state,priority,parent",
+                dump_results,
+                order_by="sequence_id",
+            )
+            if "error" in board:
+                return board
+            states = {
+                str(st.id): (str(st.name), str(st.group))
+                for st in client.states.list(workspace_slug=workspace_slug, project_id=tree_project).results
+            }
+            prefix = workitem_identifier.strip().upper().rpartition("-")[0]
+            return itqan_ext.local_tree(board["results"], states, tree_root, prefix, depth)
 
         if action == "search":
             if not query:

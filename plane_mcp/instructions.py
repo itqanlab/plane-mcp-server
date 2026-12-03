@@ -33,6 +33,8 @@ items always belong to a project; ask which if one is not named.
    `workitem delete` by work item id (set parent=<work item id> to nest).
 5. List an epic's children: `workitem list` with pql='childOf("<EPIC-IDENTIFIER>")'
    using the epic's human-readable identifier (e.g. "PROJ-12") from `workitem retrieve`.
+6. What is left under an epic, at every depth: `workitem tree` with workitem_identifier="PROJ-12".
+   One call returns totals by state, the not-done ids and each item's blocked_by.
 The same steps work on Plane Community, which has no types: resolve returns a
 "label:<uuid>" id for the project's Epic label, and create, update and list treat it as the type.
 """
