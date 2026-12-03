@@ -31,6 +31,7 @@ from plane_mcp.toolkit import (
     build_annotations,
     build_description,
     coerce_list,
+    itqan_ext,
     missing,
     needs,
     one_of,
@@ -459,6 +460,9 @@ def register(mcp: FastMCP) -> None:
             return error
 
         if action == "list":
+            # Our Plane's add-on returns every relation both ways, blocked_by and blocking included.
+            if itqan_ext.available(client):
+                return itqan_ext.server_relations(client, workspace_slug, project_id, workitem_id)
             try:
                 dependencies = client.work_items.dependencies.list(
                     workspace_slug=workspace_slug, project_id=project_id, work_item_id=workitem_id
