@@ -59,6 +59,17 @@ def test_detection_caches_a_definite_answer_only():
     assert not itqan_ext.available(SimpleNamespace(work_items=SimpleNamespace()))
 
 
+def test_ext_url_does_not_double_the_api_prefix():
+    """The SDK's config.base_path ends in /api/v1; the add-on lives at <origin>/api/v1/itqan/."""
+    seen = []
+    resource = _Resource("https://plane.example/api/v1", {"itqan_ext": True})
+    resource.session = SimpleNamespace(get=lambda url, **kw: seen.append(url) or SimpleNamespace(url=url))
+    itqan_ext.ext_get(SimpleNamespace(work_items=resource), "ping")
+    resource.config.api_root = "https://plane.example"
+    itqan_ext.ext_get(SimpleNamespace(work_items=resource), "ping")
+    assert seen == ["https://plane.example/api/v1/itqan/ping/"] * 2
+
+
 def test_local_tree_walks_every_level_once():
     rows = [
         {"id": "e", "sequence_id": 1, "name": "epic", "state": "s1", "parent": None},

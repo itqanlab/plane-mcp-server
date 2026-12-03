@@ -61,7 +61,13 @@ ORDER_BY = {
 
 
 def _base(client: Any) -> str:
-    return client.work_items.config.base_path.rstrip("/")
+    """The Plane origin. The SDK's config.base_path already ends in /api/v1; api_root is the bare origin."""
+    config = client.work_items.config
+    root = getattr(config, "api_root", None)
+    if isinstance(root, str) and root:
+        return root.rstrip("/")
+    base = config.base_path.rstrip("/")
+    return base.removesuffix("/api/v1")
 
 
 def ext_get(client: Any, path: str, params: dict[str, Any] | None = None) -> Any:
