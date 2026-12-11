@@ -2,7 +2,7 @@
 
 Read-only endpoints on our self-hosted Plane (Community, tasks.itqanlab.com) for what the
 free edition's API can't do: filter in SQL, count, walk an epic tree, and read blocked-by.
-Tickets: PMCP-26 (query, count, deploy), PMCP-27 (tree, relations). The MCP uses it through
+Tickets: PMCP-26 (query, count, deploy), PMCP-27 (tree, relations), PMCP-28 (words, search). The MCP uses it through
 `plane_mcp/toolkit/itqan_ext.py` (PMCP-25).
 
 ## Endpoints
@@ -13,8 +13,9 @@ permission as Plane's own `/api/v1/`. `<p>` = `workspaces/<slug>/projects/<proje
 | GET | What |
 |---|---|
 | `ping/` | `{"itqan_ext": true, ...}`. A stock Plane answers 404 |
-| `<p>/query/` | filters: `state`, `state_not`, `state_group`, `priority`, `parent` (uuid or PROJ-N), `label`, `assignee`, `type_id`, `sequence_id`, `updated_before/after`, `created_before/after`. Lists are comma separated. `order_by`, `per_page` (max 500), `cursor` (offset). An unknown parameter is a 400, never ignored |
+| `<p>/query/` | filters: `title`, `text` (any of the comma-separated words, case ignored; text also reads the description), `state`, `state_not`, `state_group`, `state_group_not`, `priority`, `parent` (uuid or PROJ-N), `label`, `assignee`, `type_id`, `sequence_id`, `updated_before/after`, `created_before/after`. Lists are comma separated. `order_by`, `per_page` (max 500), `cursor` (offset). An unknown parameter is a 400, never ignored |
 | `<p>/count/` | same filters, `group_by` state, state_group, priority, parent, label, assignee |
+| `workspaces/<slug>/work-items/search/` | `q` (words, any of them), `in` (title or text), `project` (uuids or identifiers), `state_group`, `state_group_not`, paging. Only projects the caller is an active member of. Totals by project and state group |
 | `<p>/<ref>/tree/` | every descendant (recursive SQL, max depth 10), totals by state and group, not-done ids, `blocked_by` per item |
 | `<p>/<ref>/relations/` | every relation both ways, named from this item's side |
 

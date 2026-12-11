@@ -10,7 +10,7 @@ from __future__ import annotations
 from django.db import connection
 from django.db.models import Count, Q
 from plane.api.views.base import BaseAPIView
-from plane.app.permissions import ProjectEntityPermission
+from plane.app.permissions import ProjectEntityPermission, WorkspaceEntityPermission
 from plane.db.models import Issue, IssueAssignee, IssueLabel, IssueRelation, Project
 from rest_framework import status
 from rest_framework.response import Response
@@ -24,6 +24,7 @@ from .params import (
     parse_group_by,
     parse_identifier,
     parse_paging,
+    parse_search,
 )
 
 RELATION_PAIRS = {
@@ -75,6 +76,10 @@ class ItqanBaseView(BaseAPIView):
                 qs = qs.exclude(state_q(values))
             elif name == "state_group":
                 qs = qs.filter(state__group__in=values)
+            elif name == "state_group_not":
+                qs = qs.exclude(state__group__in=values)
+            elif name in ("title", "text"):
+                qs = qs.filter(words_q(name, values))
             elif name == "priority":
                 qs = qs.filter(priority__in=values)
             elif name == "parent":
@@ -109,6 +114,16 @@ class ItqanBaseView(BaseAPIView):
         return qs.distinct()
 
 
+def words_q(where: str, words: list[str]) -> Q:
+    """Any of the words, case ignored: in the name (title) or the name and description (text)."""
+    q = Q(pk__in=[])
+    for word in words:
+        q |= Q(name__icontains=word)
+        if where == "text":
+            q |= Q(description_stripped__icontains=word)
+    return q
+
+
 def state_q(values: list[str]) -> Q:
     ids = [v for v in values if is_uuid(v)]
     q = Q(state_id__in=ids) if ids else Q(pk__in=[])
@@ -117,8 +132,11 @@ def state_q(values: list[str]) -> Q:
     return q
 
 
-def compact_rows(project: Project, issue_ids: list) -> list[dict]:
-    """Rows in the MCP's compact shape, labels and assignees included, in the order given."""
+def compact_rows(project: Project | None, issue_ids: list) -> list[dict]:
+    """Rows in the MCP's compact shape, labels and assignees included, in the order given.
+
+    project=None for rows from several projects: each row then also carries its project.
+    """
     if not issue_ids:
         return []
     base = {
@@ -128,6 +146,8 @@ def compact_rows(project: Project, issue_ids: list) -> list[dict]:
             "sequence_id",
             "name",
             "priority",
+            "project_id",
+            "project__identifier",
             "parent_id",
             "parent__sequence_id",
             "state_id",
@@ -158,10 +178,13 @@ def compact_rows(project: Project, issue_ids: list) -> list[dict]:
         if row is None:
             continue
         key = str(row["id"])
+        prefix = row["project__identifier"]
+        extra = {"project": str(row["project_id"]), "project_identifier": prefix} if project is None else {}
         rows.append(
             {
                 "id": key,
-                "identifier": f"{project.identifier}-{row['sequence_id']}",
+                "identifier": f"{prefix}-{row['sequence_id']}",
+                **extra,
                 "sequence_id": row["sequence_id"],
                 "name": row["name"],
                 "state": str(row["state_id"]) if row["state_id"] else None,
@@ -169,9 +192,7 @@ def compact_rows(project: Project, issue_ids: list) -> list[dict]:
                 "state_group": row["state__group"],
                 "priority": row["priority"],
                 "parent": str(row["parent_id"]) if row["parent_id"] else None,
-                "parent_identifier": (
-                    f"{project.identifier}-{row['parent__sequence_id']}" if row["parent__sequence_id"] else None
-                ),
+                "parent_identifier": (f"{prefix}-{row['parent__sequence_id']}" if row["parent__sequence_id"] else None),
                 "type_id": str(row["type_id"]) if row["type_id"] else None,
                 "labels": labels.get(key, []),
                 "assignees": assignees.get(key, []),
@@ -352,8 +373,74 @@ class WorkItemRelationsEndpoint(ItqanBaseView):
         return Response({"id": issue_id, "relations": out})
 
 
+class WorkItemSearchEndpoint(BaseAPIView):
+    """GET /api/v1/itqan/workspaces/<slug>/work-items/search/ : words across every project.
+
+    Only projects the caller is an active member of are searched, the same rule as Plane's own
+    issue search. Every match is returned, paged, with totals by project and state group.
+    """
+
+    permission_classes = [WorkspaceEntityPermission]
+
+    def get(self, request, slug):
+        params = request.query_params.dict()
+        try:
+            search = parse_search(params)
+            per_page, offset, order_by = parse_paging(
+                {k: params[k] for k in ("per_page", "cursor", "order_by") if k in params}
+            )
+        except ParamError as exc:
+            return error("invalid_param", str(exc), param=exc.param)
+        projects = Project.objects.filter(
+            workspace__slug=slug,
+            archived_at__isnull=True,
+            project_projectmember__member=request.user,
+            project_projectmember__is_active=True,
+        )
+        wanted = search.get("project")
+        if wanted:
+            ids = [v for v in wanted if is_uuid(v)]
+            idents = [v.upper() for v in wanted if not is_uuid(v)]
+            projects = projects.filter(Q(pk__in=ids) | Q(identifier__in=idents))
+        where = "text" if "text" in search else "title"
+        qs = Issue.issue_objects.filter(project__in=projects.values("id")).filter(words_q(where, search[where]))
+        if "state_group" in search:
+            qs = qs.filter(state__group__in=search["state_group"])
+        if "state_group_not" in search:
+            qs = qs.exclude(state__group__in=search["state_group_not"])
+        qs = qs.distinct()
+        total = qs.count()
+        by_project = {
+            row["project__identifier"]: row["n"]
+            for row in qs.values("project__identifier").annotate(n=Count("id")).order_by("-n")
+        }
+        by_group = {
+            row["state__group"]: row["n"] for row in qs.values("state__group").annotate(n=Count("id")).order_by("-n")
+        }
+        ids = list(qs.order_by(order_by, "-sequence_id").values_list("id", flat=True)[offset : offset + per_page])
+        next_offset = offset + per_page
+        return Response(
+            {
+                "total_count": total,
+                "count": len(ids),
+                "next_cursor": str(next_offset) if next_offset < total else None,
+                "words": search[where],
+                "searched": where,
+                "by_project": by_project,
+                "by_state_group": by_group,
+                "results": compact_rows(None, ids),
+            }
+        )
+
+
 class PingEndpoint(BaseAPIView):
     """GET /api/v1/itqan/ping/ : lets the MCP detect the add-on once per session."""
 
     def get(self, request):
-        return Response({"itqan_ext": True, "version": 1, "features": ["query", "count", "tree", "relations"]})
+        return Response(
+            {
+                "itqan_ext": True,
+                "version": 2,
+                "features": ["query", "count", "tree", "relations", "words", "search"],
+            }
+        )
