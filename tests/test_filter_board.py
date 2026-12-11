@@ -52,7 +52,7 @@ def test_unknown_state_name_names_the_known_ones():
 
 
 def test_unevaluable_pql_says_what_is_supported():
-    out = run('name ~ "x"')
+    out = run('priority = "low" OR state = "Todo"')
     assert "cannot be evaluated" in out["error"] and "state accepts a name" in out["supported_here"]
 
 

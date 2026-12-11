@@ -54,7 +54,14 @@ DATE_FIELDS = {"updated_at", "created_at"}
 # A row carries a list of labels; `label = "x"` asks whether x is among them. PQL names
 # the field `label`, the row names it `labels`, and clauses use the row's name.
 LIST_FIELDS = {"labels"}
-FIELD_ALIASES = {"label": "labels"}
+# Word search: `title ~ "custody"` is true when the name contains the word, case ignored.
+# Several words, as `title ~ ("a", "b")` or `title ~ "a" OR title ~ "b"`, match any of them.
+# `text ~` also looks in the description, which board rows do not carry: server add-on only.
+WORD_FIELDS = {"name", "text"}
+# Fields only the server add-on answers exactly; the client side reads them as unevaluable,
+# except filter_board, which turns state_group into the project's state ids.
+SERVER_ONLY_FIELDS = {"text", "state_group"}
+FIELD_ALIASES = {"label": "labels", "title": "name", "stateGroup": "state_group", "stategroup": "state_group"}
 EVALUABLE_FIELDS = {
     "state",
     "priority",
@@ -65,6 +72,8 @@ EVALUABLE_FIELDS = {
     "is_draft",
     "external_source",
     "external_id",
+    "state_group",
+    *WORD_FIELDS,
     *LIST_FIELDS,
     *DATE_FIELDS,
 }
@@ -74,7 +83,7 @@ COMPARISONS = tuple(_COMPARE)
 _CLAUSE = re.compile(
     r"""^\s*
     (?P<field>[A-Za-z_][A-Za-z0-9_]*)\s*
-    (?P<op><=|>=|<|>|!=|=|\bNOT\s+IN\b|\bIN\b)\s*
+    (?P<op><=|>=|<|>|!=|=|~|\bNOT\s+IN\b|\bIN\b)\s*
     (?P<value>\(.*?\)|"[^"]*"|'[^']*'|[^\s()]+)
     \s*$""",
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
@@ -118,19 +127,79 @@ def as_datetime(value: Any) -> datetime | None:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
+def split_outside(text: str, keyword: str) -> list[str]:
+    """Split on a keyword (AND, OR) that sits outside quotes and parentheses."""
+    parts: list[str] = []
+    depth, quote, start, i = 0, "", 0, 0
+    pattern = re.compile(rf"\b{keyword}\b", re.IGNORECASE)
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0:
+            match = pattern.match(text, i)
+            if match and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+                parts.append(text[start:i])
+                i = start = match.end()
+                continue
+        i += 1
+    parts.append(text[start:])
+    return parts
+
+
+_WORD_CLAUSE = re.compile(r"""^\s*(?P<field>[A-Za-z_]+)\s*~\s*(?P<value>"[^"]*"|'[^']*'|\(.*\))\s*$""", re.DOTALL)
+
+
+def _collapse_word_or(group: str) -> str | None:
+    """`title ~ "a" OR title ~ "b"` as `title ~ ("a", "b")`; None when it is any other OR."""
+    field, words = None, []
+    for part in split_outside(group, "OR"):
+        m = _WORD_CLAUSE.match(part)
+        if not m:
+            return None
+        name = FIELD_ALIASES.get(m.group("field"), m.group("field"))
+        if name not in WORD_FIELDS or field not in (None, name):
+            return None
+        field = name
+        words.extend(_values(m.group("value")))
+    quoted = ", ".join('"' + w.replace('"', "") + '"' for w in words)
+    return f"{field} ~ ({quoted})"
+
+
+def _fold_or(pql: str) -> str:
+    """Fold every OR of word clauses on one field into one clause; leave any other OR alone."""
+    clauses = []
+    for part in split_outside(pql, "AND"):
+        text = part.strip()
+        inner = text[1:-1] if text.startswith("(") and text.endswith(")") else text
+        if len(split_outside(inner, "OR")) > 1:
+            folded = _collapse_word_or(inner)
+            clauses.append(folded if folded is not None else part)
+        else:
+            clauses.append(part)
+    return " AND ".join(c.strip() for c in clauses)
+
+
 def parse(pql: str) -> list[tuple[str, str, list[str]]]:
     """Parse a supported pql into (field, op, values). Raise Unevaluable otherwise."""
     if not pql or not pql.strip():
         raise Unevaluable("empty")
-    if re.search(r"\bOR\b", pql, re.IGNORECASE):
-        raise Unevaluable("OR is not evaluated client-side")
+    pql = _fold_or(pql)
+    if any(len(split_outside(p, "OR")) > 1 for p in split_outside(pql, "AND")):
+        raise Unevaluable('OR is only evaluated between word clauses on one field (title ~ "a" OR title ~ "b")')
     if re.search(r"[A-Za-z_]+\s*\([^)]*\)\s*(AND|$)", pql, re.IGNORECASE) and not re.search(
-        r"\b(IN|NOT\s+IN)\b", pql, re.IGNORECASE
+        r"\b(IN|NOT\s+IN)\b|~", pql, re.IGNORECASE
     ):
         raise Unevaluable("function calls are not evaluated client-side")
 
     clauses = []
-    for part in re.split(r"\bAND\b", pql, flags=re.IGNORECASE):
+    for part in split_outside(pql, "AND"):
         m = _CLAUSE.match(part)
         if not m:
             raise Unevaluable(f"unparsed clause: {part.strip()!r}")
@@ -139,6 +208,8 @@ def parse(pql: str) -> list[tuple[str, str, list[str]]]:
             raise Unevaluable(f"field not evaluable client-side: {field}")
         op = re.sub(r"\s+", " ", m.group("op").strip().upper())
         values = _values(m.group("value"))
+        if (op == "~") != (field in WORD_FIELDS):
+            raise Unevaluable(f"{field} {op}: ~ is for title and text only, and they take only ~")
         if (op in COMPARISONS) != (field in DATE_FIELDS):
             raise Unevaluable(f"{field} {op} is not evaluated client-side; <, <=, >, >= are for dates only")
         if op in COMPARISONS and (len(values) != 1 or as_datetime(values[0]) is None):
@@ -170,7 +241,13 @@ def matches(row: dict[str, Any], clauses: list[tuple[str, str, list[str]]]) -> b
     for field, op, values in clauses:
         got = _row_value(row, field)
         vals = [str(v) for v in values]
-        if field in LIST_FIELDS:
+        if op == "~":
+            if field != "name":
+                return False  # text ~ is server-only; filter_board refuses it before here
+            name = (got or "").lower()
+            if not any(v.lower() in name for v in vals):
+                return False
+        elif field in LIST_FIELDS:
             carried = not _row_ids(row, field).isdisjoint(vals)
             if carried != (op in ("=", "IN")):
                 return False
@@ -209,6 +286,9 @@ def apply_fallback(pql: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
     """
     try:
         clauses = parse(pql)
+        server_only = sorted({f for f, _, _ in clauses} & SERVER_ONLY_FIELDS)
+        if server_only:
+            raise Unevaluable(f"{', '.join(server_only)} needs the server add-on")
     except Unevaluable as exc:
         return {
             "applied": "unverified",
@@ -293,6 +373,19 @@ def _resolve_state_names(clauses, state_ids_by_name: dict[str, str]):
     return resolved, unknown
 
 
+def _state_groups_as_states(clauses, states):
+    """`state_group IN ("started")` as `state IN (<ids of the started states>)`."""
+    out = []
+    for field, op, values in clauses:
+        if field == "state_group":
+            wanted = {v.lower() for v in values}
+            ids = [str(s.id) for s in states if str(getattr(s, "group", "")).lower() in wanted]
+            field, op = "state", ("IN" if op in ("=", "IN") else "NOT IN")
+            values = ids
+        out.append((field, op, values))
+    return out
+
+
 PRIORITY_RANK = {"urgent": 0, "high": 1, "medium": 2, "low": 3, "none": 4}
 
 
@@ -371,15 +464,21 @@ def filter_board(
             "error": f"This Plane edition cannot filter server-side, and this pql cannot be "
             f"evaluated client-side ({exc}).",
             "supported_here": 'field = "v", field != "v", field IN ("a","b"), NOT IN, joined by AND; '
-            'dates take <, <=, >, >= "2026-09-18". Fields: ' + ", ".join(sorted(EVALUABLE_FIELDS)) + ". "
+            'dates take <, <=, >, >= "2026-09-18"; title ~ "word", and an OR of title ~ clauses. Fields: '
+            + ", ".join(sorted(EVALUABLE_FIELDS))
+            + ". "
             'state accepts a name, e.g. state = "Todo". label = "<uuid>" matches rows carrying that label. '
             'childOf("PROJ-N") is the only function.',
         }
-    if any(field == "state" for field, _, _ in clauses):
-        names = {str(s.name).lower(): str(s.id) for s in list_states()}
+    if any(field == "text" for field, _, _ in clauses):
+        return {"error": "text ~ reads descriptions, which only the server add-on can search. Use title ~ here."}
+    if any(field in ("state", "state_group") for field, _, _ in clauses):
+        states = list(list_states())
+        names = {str(s.name).lower(): str(s.id) for s in states}
         clauses, unknown = _resolve_state_names(clauses, names)
         if unknown:
             return {"error": f"unknown state name(s): {unknown}", "known_states": sorted(names)}
+        clauses = _state_groups_as_states(clauses, states)
 
     wanted = None
     if fields:
@@ -431,11 +530,15 @@ def group_field(group_by: str) -> str:
     return group_by
 
 
+# A clause field that is not a row column reads this column instead.
+COLUMN_OF = {"state_group": "state", "text": "name"}
+
+
 def clause_columns(pql: str) -> list[str]:
     """The row columns a pql's clauses read; empty when the pql is not evaluable here."""
     pql = CHILD_OF.sub('parent = "-"', pql or "")  # the columns only; nothing is looked up
     try:
-        return sorted({f for f, _, _ in parse(pql)}) if pql and pql.strip() else []
+        return sorted({COLUMN_OF.get(f, f) for f, _, _ in parse(pql)}) if pql and pql.strip() else []
     except Unevaluable:
         return []  # apply_fallback / filter_board report the unevaluable pql themselves
 

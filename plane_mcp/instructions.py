@@ -11,8 +11,17 @@ SERVER_INSTRUCTIONS = """
 
 Plane works on ids. Most can be skipped, so look one up only when a call refuses a name.
 1. Find a ticket: by its PROJ-N with `workitem retrieve_by_identifier` or `workitem body`,
-   or by words with `workitem search` (whole workspace, no project id). Pick one of these;
-   do not run a list and a search for the same thing.
+   or by words with `workitem search`. Pick one of these; do not run a list and a search
+   for the same thing.
+
+   Scope: a question about "our tickets" means the project of the folder you work in. Its
+   `.plane/config.json` names it (plane.project_id): pass that as project_id. Search the
+   whole workspace only when the folder names no project.
+
+   Questions by topic ("how many custody tickets are open") take one call, never a board scan:
+   `workitem search` with query="custody, عهدة", project_id, pql="stateGroup IN openStates()"
+   returns every match with totals by state group. `workitem count` with
+   pql='title ~ "custody" OR title ~ "عهدة"' and group_by="state__group" counts them.
 2. Change it in ONE `workitem update` with workitem_identifier="PROJ-N": state by name,
    assignees by email or display name, priority, dates, all together. Decide every field
    first; a second update for a field you forgot is a wasted call.

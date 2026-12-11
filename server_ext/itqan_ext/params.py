@@ -11,7 +11,22 @@ from datetime import date, datetime, time, timezone
 from typing import Any
 
 # Query parameter -> how it filters. Every list value is a comma-separated string.
-LIST_FIELDS = ("state", "state_not", "state_group", "priority", "parent", "label", "type_id", "sequence_id", "assignee")
+LIST_FIELDS = (
+    "state",
+    "state_not",
+    "state_group",
+    "state_group_not",
+    "priority",
+    "parent",
+    "label",
+    "type_id",
+    "sequence_id",
+    "assignee",
+)
+# Word filters: a row matches when it contains ANY of the words, case ignored.
+# title looks at the name; text looks at the name and the description.
+WORD_FIELDS = ("title", "text")
+MAX_WORDS = 20
 DATE_FIELDS = ("updated_before", "updated_after", "created_before", "created_after")
 
 STATE_GROUPS = ("backlog", "unstarted", "started", "completed", "cancelled", "triage")
@@ -82,7 +97,8 @@ def parse_filters(query: dict[str, Any]) -> dict[str, Any]:
     parameters other than paging and grouping are refused, so a typo never silently
     matches the whole board.
     """
-    allowed = set(LIST_FIELDS) | set(DATE_FIELDS) | {"per_page", "cursor", "order_by", "group_by", "fields"}
+    paging = {"per_page", "cursor", "order_by", "group_by", "fields"}
+    allowed = set(LIST_FIELDS) | set(WORD_FIELDS) | set(DATE_FIELDS) | paging
     unknown = sorted(set(query) - allowed)
     if unknown:
         raise ParamError(unknown[0], f"unknown filter; allowed: {', '.join(sorted(allowed))}")
@@ -92,7 +108,7 @@ def parse_filters(query: dict[str, Any]) -> dict[str, Any]:
         values = split_list(query.get(name))
         if not values:
             continue
-        if name == "state_group":
+        if name in ("state_group", "state_group_not"):
             bad = [v for v in values if v.lower() not in STATE_GROUPS]
             if bad:
                 raise ParamError(name, f"{bad[0]!r} is not one of {', '.join(STATE_GROUPS)}")
@@ -117,11 +133,58 @@ def parse_filters(query: dict[str, Any]) -> dict[str, Any]:
                 raise ParamError(name, f"{bad[0]!r} is neither a uuid nor PROJ-N")
         filters[name] = values
 
+    for name in WORD_FIELDS:
+        words = parse_words(name, query.get(name))
+        if words:
+            filters[name] = words
+
     for name in DATE_FIELDS:
         raw = query.get(name)
         if raw:
             filters[name] = parse_date(name, raw)
     return filters
+
+
+def parse_words(param: str, raw: str | None) -> list[str]:
+    """Comma-separated words for a word filter, trimmed, duplicates dropped, order kept."""
+    words: list[str] = []
+    for word in split_list(raw):
+        if word.lower() not in (w.lower() for w in words):
+            words.append(word)
+    if len(words) > MAX_WORDS:
+        raise ParamError(param, f"at most {MAX_WORDS} words")
+    return words
+
+
+SEARCH_PARAMS = ("q", "in", "project", "state_group", "state_group_not", "per_page", "cursor", "order_by")
+
+
+def parse_search(query: dict[str, Any]) -> dict[str, Any]:
+    """The workspace search: q (words, any of them), in (title or text), project, state groups.
+
+    project takes project uuids or identifiers (HLMNA), comma separated.
+    """
+    unknown = sorted(set(query) - set(SEARCH_PARAMS))
+    if unknown:
+        raise ParamError(unknown[0], f"unknown parameter; allowed: {', '.join(SEARCH_PARAMS)}")
+    words = parse_words("q", query.get("q"))
+    if not words:
+        raise ParamError("q", "give at least one word")
+    where = (query.get("in") or "title").strip().lower()
+    if where not in WORD_FIELDS:
+        raise ParamError("in", f"one of {', '.join(WORD_FIELDS)}")
+    out: dict[str, Any] = {where: words}
+    projects = split_list(query.get("project"))
+    if projects:
+        out["project"] = projects
+    for name in ("state_group", "state_group_not"):
+        values = [v.lower() for v in split_list(query.get(name))]
+        bad = [v for v in values if v not in STATE_GROUPS]
+        if bad:
+            raise ParamError(name, f"{bad[0]!r} is not one of {', '.join(STATE_GROUPS)}")
+        if values:
+            out[name] = values
+    return out
 
 
 def parse_paging(query: dict[str, Any]) -> tuple[int, int, str]:
