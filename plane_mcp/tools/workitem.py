@@ -134,7 +134,14 @@ ACTIONS = (
         note="pre-pick facts for up to 25 PROJ-N tickets in one call; comments=true adds comment counts",
         read=True,
     ),
-    Action("search", ("query",), ("expand", "fields", "external_id", "external_source", "order_by"), read=True),
+    Action(
+        "search",
+        ("query",),
+        ("project_id", "pql", "per_page", "cursor", "fields", "order_by", "expand", "external_id", "external_source"),
+        note="title words, any of them ('custody, عهدة'); every match, paged, with totals; optional project_id "
+        "(uuid or HLMNA) and pql stateGroup only. Plane alone caps it at 10",
+        read=True,
+    ),
     Action(
         "count",
         optional=("project_id", "pql", "group_by", "sub_group_by"),
@@ -354,8 +361,10 @@ FOOTER = (
     "date. Rows then sort by priority (urgent first, newest first within it) and per_page caps them; "
     "order_by may be priority, -updated_at, updated_at, sequence_id or -sequence_id. Stale tickets: "
     'pql=\'state NOT IN ("Done","Cancelled") AND updated_at < "<today minus 14 days>"\'.\n'
+    'Words: title ~ "a" OR title ~ "b" matches titles holding either; text ~ also reads '
+    "descriptions. stateGroup takes a group or openStates() / closedStates().\n"
     f"count group_by and sub_group_by accept: {', '.join(GROUP_BY_VALUES)}. These are grouping "
-    "keys only -- they are not PQL filter fields, and filtering on state__group is rejected."
+    "keys only -- they are not PQL filter fields; filter with stateGroup instead."
 )
 
 LEGACY = {
@@ -593,6 +602,8 @@ def register(mcp: FastMCP) -> None:
 
         # An epic on an edition with no types is a label (see label_types): its type reads as one.
         pql = label_type_pql(pql)
+        # openStates() and friends as plain state group lists, which every path can answer.
+        pql = itqan_ext.expand_state_functions(pql)
 
         def client_pql(text: str) -> str | dict[str, Any]:
             """The pql the client-side filter evaluates: childOf("PROJ-N") as parent = "<uuid>"."""
@@ -799,7 +810,34 @@ def register(mcp: FastMCP) -> None:
         if action == "search":
             if not query:
                 return missing(action, "query")
-            return client.work_items.search(workspace_slug=workspace_slug, query=query, params=retrieve_params())
+            words = itqan_ext.search_words(query)
+            if itqan_ext.available(client) and words:
+                state_params = itqan_ext.search_state_params(pql)
+                if isinstance(state_params, str):
+                    return {"error": state_params}
+                found = itqan_ext.server_search(
+                    client,
+                    workspace_slug,
+                    words,
+                    project=project_id,
+                    state_params=state_params,
+                    per_page=per_page,
+                    cursor=cursor,
+                    order_by=order_by,
+                    fields=opt(fields),
+                )
+                if found is not None:
+                    return found
+            if pql or project_id:
+                return {
+                    "error": "this Plane has no server add-on, so search takes no project_id or pql. Use "
+                    "list with project_id and pql 'title ~ \"word\"' instead."
+                }
+            result = client.work_items.search(workspace_slug=workspace_slug, query=query, params=retrieve_params())
+            data = result.model_dump() if hasattr(result, "model_dump") else result
+            if isinstance(data, dict):
+                data["note"] = "Plane caps this search at 10 hits. For every match use list with pql 'title ~'."
+            return data
 
         if action == "triage":
             identifiers = coerce_list(workitem_identifiers) or []

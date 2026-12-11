@@ -14,6 +14,7 @@ answers the ping with 404, so the fork still works everywhere else.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from plane.errors.errors import HttpError
@@ -31,7 +32,10 @@ _LIST_PARAMS: dict[str, tuple[str | None, str | None]] = {
     "labels": ("label", None),
     "type_id": ("type_id", None),
     "sequence_id": ("sequence_id", None),
+    "state_group": ("state_group", "state_group_not"),
 }
+# Word clauses (`title ~ "x"`, `text ~ "x"`) -> the add-on's any-of-the-words filters.
+_WORD_PARAMS = {"name": "title", "text": "text"}
 _DATE_PARAMS = {
     ("updated_at", "<"): "updated_before",
     ("updated_at", ">"): "updated_after",
@@ -114,6 +118,12 @@ def pql_params(pql: str) -> dict[str, str] | None:
         return None
     params: dict[str, list[str]] = {}
     for field, op, values in clauses:
+        if op == "~":
+            name = _WORD_PARAMS.get(field)
+            if name is None or name in params or any("," in v or not v.strip() for v in values):
+                return None  # the add-on splits words on commas
+            params[name] = [v.strip() for v in values]
+            continue
         if (field, op) in _DATE_PARAMS:
             name = _DATE_PARAMS[(field, op)]
             if name in params:
@@ -183,6 +193,65 @@ def server_count(
 def server_tree(client: Any, workspace_slug: str, project_id: str, ref: str, depth: int = 0) -> dict[str, Any]:
     params = {"depth": str(depth)} if depth else None
     return ext_get(client, f"workspaces/{workspace_slug}/projects/{project_id}/work-items/{ref}/tree", params)
+
+
+def server_search(
+    client: Any,
+    workspace_slug: str,
+    words: list[str],
+    *,
+    project: str = "",
+    state_params: dict[str, str] | None = None,
+    per_page: int = 0,
+    cursor: str = "",
+    order_by: str = "",
+    fields: str | None = None,
+) -> dict[str, Any] | None:
+    """Every work item whose title has any of the words, across the caller's projects, paged."""
+    if order_by not in ORDER_BY:
+        return None
+    query: dict[str, str] = {"q": ",".join(words), "order_by": ORDER_BY[order_by], **(state_params or {})}
+    if project:
+        query["project"] = project
+    if per_page:
+        query["per_page"] = str(per_page)
+    if cursor:
+        query["cursor"] = cursor
+    body = ext_get(client, f"workspaces/{workspace_slug}/work-items/search", query)
+    keep = f"{fields},project_identifier" if fields else None
+    return {**body, "results": keep_fields(body["results"], keep), "searched": "server"}
+
+
+OPEN_STATES = re.compile(r"\b(openStates|activeStates|closedStates)\(\s*\)", re.IGNORECASE)
+_STATE_FUNCS = {
+    "openstates": '("backlog", "unstarted", "started")',
+    "activestates": '("unstarted", "started")',
+    "closedstates": '("completed", "cancelled")',
+}
+
+
+def expand_state_functions(pql: str) -> str:
+    """openStates(), activeStates() and closedStates() as their state group lists."""
+    return OPEN_STATES.sub(lambda m: _STATE_FUNCS[m.group(1).lower()], pql or "")
+
+
+def search_state_params(pql: str) -> dict[str, str] | str:
+    """search's pql: stateGroup clauses only. Returns the add-on params, or an error text."""
+    if not (pql or "").strip():
+        return {}
+    params = pql_params(expand_state_functions(pql))
+    if params is None or set(params) - {"state_group", "state_group_not"}:
+        return (
+            "search takes stateGroup clauses only in pql, e.g. stateGroup IN openStates(). "
+            "For other filters use list or count with project_id and pql."
+        )
+    return params
+
+
+def search_words(query: str) -> list[str]:
+    """'custody, عهدة' or 'custody OR عهدة' -> ['custody', 'عهدة']. A phrase stays one word."""
+    parts = re.split(r",|\s+OR\s+", query or "", flags=re.IGNORECASE)
+    return [p.strip().strip("\"'").strip() for p in parts if p.strip().strip("\"'").strip()]
 
 
 def server_relations(client: Any, workspace_slug: str, project_id: str, ref: str) -> dict[str, Any]:
